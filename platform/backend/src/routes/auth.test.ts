@@ -1,0 +1,870 @@
+import { createHash } from "node:crypto";
+import { IDENTITY_PROVIDER_ID, LLM_PROXY_OAUTH_SCOPE } from "@archestra/shared";
+import { vi } from "vitest";
+import { betterAuth } from "@/auth";
+import config from "@/config";
+import LlmOauthClientModel from "@/models/llm-oauth-client";
+import OAuthAccessTokenModel from "@/models/oauth-access-token";
+import OrganizationModel from "@/models/organization";
+import type { FastifyInstanceWithZod } from "@/server";
+import { createFastifyInstance } from "@/server";
+import { afterEach, beforeEach, describe, expect, test } from "@/test";
+
+vi.mock("@/auth", () => ({
+  betterAuth: {
+    handler: vi.fn(),
+  },
+}));
+
+describe("auth routes", () => {
+  let app: FastifyInstanceWithZod;
+
+  beforeEach(async () => {
+    app = createFastifyInstance();
+    const { default: authRoutes } = await import("./auth");
+    await app.register(authRoutes);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await app.close();
+  });
+
+  test("applies organization OAuth token lifetime to OAuth 2.1 token responses", async ({
+    makeAgent,
+    makeOAuthAccessToken,
+    makeOAuthClient,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const user = await makeUser();
+    const organization = await makeOrganization();
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 604_800,
+    });
+    const agent = await makeAgent({ organizationId: organization.id });
+    const client = await makeOAuthClient({ userId: user.id });
+    const rawAccessToken = "standard-oauth-access-token";
+    const tokenHash = createHash("sha256")
+      .update(rawAccessToken)
+      .digest("base64url");
+    await makeOAuthAccessToken(client.clientId, user.id, {
+      token: tokenHash,
+      expiresAt: new Date("2026-01-01T01:00:00.000Z"),
+    });
+    const issuedAtSeconds = 1_767_225_600;
+    const betterAuthHandler = vi.mocked(betterAuth.handler);
+    betterAuthHandler.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: rawAccessToken,
+          token_type: "Bearer",
+          expires_in: 3_600,
+          expires_at: issuedAtSeconds + 3_600,
+          scope: "mcp",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+        },
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      payload: {
+        grant_type: "authorization_code",
+        client_id: client.clientId,
+        code: "auth-code",
+        resource: `http://localhost:3000/v1/mcp/${agent.id}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      access_token: rawAccessToken,
+      expires_in: 604_800,
+      expires_at: issuedAtSeconds + 604_800,
+    });
+
+    const forwardedRequest = betterAuthHandler.mock.calls[0]?.[0] as Request;
+    expect(await forwardedRequest.clone().json()).not.toHaveProperty(
+      "resource",
+    );
+
+    const storedToken = await OAuthAccessTokenModel.getByTokenHash(tokenHash);
+    expect(storedToken?.expiresAt).toEqual(
+      new Date((issuedAtSeconds + 604_800) * 1000),
+    );
+  });
+
+  test("issues LLM OAuth client access tokens with client credentials", async ({
+    makeAgent,
+    makeLlmProviderApiKey,
+    makeOrganization,
+    makeSecret,
+  }) => {
+    const organization = await makeOrganization();
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 31_536_000,
+    });
+    const agent = await makeAgent({
+      organizationId: organization.id,
+      agentType: "llm_proxy",
+    });
+    const secret = await makeSecret({ secret: { apiKey: "sk-openai" } });
+    const providerKey = await makeLlmProviderApiKey(
+      organization.id,
+      secret.id,
+      { provider: "openai" },
+    );
+    const { oauthClient, clientSecret } = await LlmOauthClientModel.create({
+      organizationId: organization.id,
+      name: "Backend Service",
+      allowedLlmProxyIds: [agent.id],
+      providerApiKeys: [
+        { provider: "openai", providerApiKeyId: providerKey.id },
+      ],
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      payload: {
+        grant_type: "client_credentials",
+        client_id: oauthClient.clientId,
+        client_secret: clientSecret,
+        scope: LLM_PROXY_OAUTH_SCOPE,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      token_type: "Bearer",
+      expires_in: 3600,
+      scope: LLM_PROXY_OAUTH_SCOPE,
+    });
+    expect(response.json().access_token).toMatch(/^llm_at_/);
+
+    const tokenHash = createHash("sha256")
+      .update(response.json().access_token)
+      .digest("base64url");
+    const storedToken = await OAuthAccessTokenModel.getByTokenHash(tokenHash);
+    expect(storedToken?.clientId).toBe(oauthClient.clientId);
+    expect(storedToken?.userId).toBeNull();
+    expect(storedToken?.scopes).toEqual([LLM_PROXY_OAUTH_SCOPE]);
+  });
+
+  test("rejects LLM OAuth client credentials with an invalid secret", async ({
+    makeAgent,
+    makeLlmProviderApiKey,
+    makeOrganization,
+    makeSecret,
+  }) => {
+    const organization = await makeOrganization();
+    const agent = await makeAgent({
+      organizationId: organization.id,
+      agentType: "llm_proxy",
+    });
+    const secret = await makeSecret({ secret: { apiKey: "sk-openai" } });
+    const providerKey = await makeLlmProviderApiKey(
+      organization.id,
+      secret.id,
+      { provider: "openai" },
+    );
+    const { oauthClient } = await LlmOauthClientModel.create({
+      organizationId: organization.id,
+      name: "Backend Service",
+      allowedLlmProxyIds: [agent.id],
+      providerApiKeys: [
+        { provider: "openai", providerApiKeyId: providerKey.id },
+      ],
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      payload: {
+        grant_type: "client_credentials",
+        client_id: oauthClient.clientId,
+        client_secret: "wrong-secret",
+        scope: LLM_PROXY_OAUTH_SCOPE,
+      },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "invalid_client" });
+  });
+
+  test("rejects LLM OAuth client credentials without the proxy scope", async ({
+    makeAgent,
+    makeLlmProviderApiKey,
+    makeOrganization,
+    makeSecret,
+  }) => {
+    const organization = await makeOrganization();
+    const agent = await makeAgent({
+      organizationId: organization.id,
+      agentType: "llm_proxy",
+    });
+    const secret = await makeSecret({ secret: { apiKey: "sk-openai" } });
+    const providerKey = await makeLlmProviderApiKey(
+      organization.id,
+      secret.id,
+      { provider: "openai" },
+    );
+    const { oauthClient, clientSecret } = await LlmOauthClientModel.create({
+      organizationId: organization.id,
+      name: "Backend Service",
+      allowedLlmProxyIds: [agent.id],
+      providerApiKeys: [
+        { provider: "openai", providerApiKeyId: providerKey.id },
+      ],
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      payload: {
+        grant_type: "client_credentials",
+        client_id: oauthClient.clientId,
+        client_secret: clientSecret,
+        scope: "mcp",
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      error: "invalid_scope",
+      error_description: `${LLM_PROXY_OAUTH_SCOPE} scope is required`,
+    });
+  });
+
+  test("applies organization OAuth token lifetime to user LLM proxy token responses", async ({
+    makeMember,
+    makeOAuthAccessToken,
+    makeOAuthClient,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const user = await makeUser();
+    const organization = await makeOrganization();
+    await makeMember(user.id, organization.id);
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 31_536_000,
+    });
+    const client = await makeOAuthClient({ userId: user.id });
+    const rawAccessToken = "model-router-user-oauth-access-token";
+    const tokenHash = createHash("sha256")
+      .update(rawAccessToken)
+      .digest("base64url");
+    await makeOAuthAccessToken(client.clientId, user.id, {
+      token: tokenHash,
+      expiresAt: new Date("2026-01-01T01:00:00.000Z"),
+    });
+    vi.mocked(betterAuth.handler).mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: rawAccessToken,
+          token_type: "Bearer",
+          expires_in: 3_600,
+          scope: `openid profile email ${LLM_PROXY_OAUTH_SCOPE}`,
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+        },
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      payload: {
+        grant_type: "authorization_code",
+        client_id: client.clientId,
+        code: "auth-code",
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      access_token: rawAccessToken,
+      expires_in: 31_536_000,
+      scope: `openid profile email ${LLM_PROXY_OAUTH_SCOPE}`,
+    });
+
+    const storedToken = await OAuthAccessTokenModel.getByTokenHash(tokenHash);
+    expect(storedToken?.expiresAt.getTime()).toBeGreaterThan(
+      Date.now() + 31_535_000 * 1000,
+    );
+  });
+
+  test("applies OAuth token lifetime when resource uses the token endpoint origin", async ({
+    makeAgent,
+    makeOAuthAccessToken,
+    makeOAuthClient,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const user = await makeUser();
+    const organization = await makeOrganization();
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 31_536_000,
+    });
+    const agent = await makeAgent({ organizationId: organization.id });
+    const client = await makeOAuthClient({ userId: user.id });
+    const rawAccessToken = "inspector-oauth-access-token";
+    const tokenHash = createHash("sha256")
+      .update(rawAccessToken)
+      .digest("base64url");
+    await makeOAuthAccessToken(client.clientId, user.id, {
+      token: tokenHash,
+      expiresAt: new Date("2026-01-01T01:00:00.000Z"),
+    });
+    vi.mocked(betterAuth.handler).mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: rawAccessToken,
+          token_type: "Bearer",
+          expires_in: 3_600,
+          scope: "mcp",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+        },
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      headers: {
+        host: "localhost:9000",
+      },
+      payload: {
+        grant_type: "authorization_code",
+        client_id: client.clientId,
+        code: "auth-code",
+        resource: `http://localhost:9000/v1/mcp/${agent.id}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      access_token: rawAccessToken,
+      expires_in: 31_536_000,
+    });
+  });
+
+  test("applies OAuth token lifetime for HTTPS token endpoint origin behind proxy", async ({
+    makeAgent,
+    makeOAuthAccessToken,
+    makeOAuthClient,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const user = await makeUser();
+    const organization = await makeOrganization();
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 31_536_000,
+    });
+    const agent = await makeAgent({ organizationId: organization.id });
+    const client = await makeOAuthClient({ userId: user.id });
+    const rawAccessToken = "https-inspector-oauth-access-token";
+    const tokenHash = createHash("sha256")
+      .update(rawAccessToken)
+      .digest("base64url");
+    await makeOAuthAccessToken(client.clientId, user.id, {
+      token: tokenHash,
+      expiresAt: new Date("2026-01-01T01:00:00.000Z"),
+    });
+    vi.mocked(betterAuth.handler).mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: rawAccessToken,
+          token_type: "Bearer",
+          expires_in: 3_600,
+          scope: "mcp",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+        },
+      ),
+    );
+
+    const originalTrustProxy = config.api.trustProxy;
+    const originalAllowlist = process.env.ARCHESTRA_API_BASE_URL;
+    config.api.trustProxy = true;
+    process.env.ARCHESTRA_API_BASE_URL = "https://backend.example.com";
+    await app.close();
+    app = await createAuthTestApp();
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/auth/oauth2/token",
+        headers: {
+          host: "backend.example.com",
+          "x-forwarded-proto": "https",
+        },
+        payload: {
+          grant_type: "authorization_code",
+          client_id: client.clientId,
+          code: "auth-code",
+          resource: `https://backend.example.com/v1/mcp/${agent.id}`,
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        access_token: rawAccessToken,
+        expires_in: 31_536_000,
+      });
+    } finally {
+      config.api.trustProxy = originalTrustProxy;
+      if (originalAllowlist === undefined) {
+        delete process.env.ARCHESTRA_API_BASE_URL;
+      } else {
+        process.env.ARCHESTRA_API_BASE_URL = originalAllowlist;
+      }
+    }
+  });
+
+  test("ignores forwarded resource origin when proxy trust is disabled", async ({
+    makeAgent,
+    makeOAuthAccessToken,
+    makeOAuthClient,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const user = await makeUser();
+    const organization = await makeOrganization();
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 31_536_000,
+    });
+    const agent = await makeAgent({ organizationId: organization.id });
+    const client = await makeOAuthClient({ userId: user.id });
+    const rawAccessToken = "untrusted-forwarded-host-oauth-access-token";
+    const tokenHash = createHash("sha256")
+      .update(rawAccessToken)
+      .digest("base64url");
+    await makeOAuthAccessToken(client.clientId, user.id, {
+      token: tokenHash,
+      expiresAt: new Date("2026-01-01T01:00:00.000Z"),
+    });
+    vi.mocked(betterAuth.handler).mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: rawAccessToken,
+          token_type: "Bearer",
+          expires_in: 3_600,
+          scope: "mcp",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+        },
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      headers: {
+        host: "localhost:9000",
+        "x-forwarded-host": "gateway.example.com",
+        "x-forwarded-proto": "https",
+      },
+      payload: {
+        grant_type: "authorization_code",
+        client_id: client.clientId,
+        code: "auth-code",
+        resource: `https://gateway.example.com/v1/mcp/${agent.id}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      access_token: rawAccessToken,
+      expires_in: 3_600,
+    });
+  });
+
+  test("applies OAuth token lifetime when forwarded host is the resource origin", async ({
+    makeAgent,
+    makeOAuthAccessToken,
+    makeOAuthClient,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const user = await makeUser();
+    const organization = await makeOrganization();
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 31_536_000,
+    });
+    const agent = await makeAgent({ organizationId: organization.id });
+    const client = await makeOAuthClient({ userId: user.id });
+    const rawAccessToken = "forwarded-host-oauth-access-token";
+    const tokenHash = createHash("sha256")
+      .update(rawAccessToken)
+      .digest("base64url");
+    await makeOAuthAccessToken(client.clientId, user.id, {
+      token: tokenHash,
+      expiresAt: new Date("2026-01-01T01:00:00.000Z"),
+    });
+    vi.mocked(betterAuth.handler).mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: rawAccessToken,
+          token_type: "Bearer",
+          expires_in: 3_600,
+          scope: "mcp",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+        },
+      ),
+    );
+
+    const originalTrustProxy = config.api.trustProxy;
+    const originalAllowlist = process.env.ARCHESTRA_API_BASE_URL;
+    config.api.trustProxy = true;
+    process.env.ARCHESTRA_API_BASE_URL = "https://gateway.example.com";
+    await app.close();
+    app = await createAuthTestApp();
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/auth/oauth2/token",
+        headers: {
+          host: "localhost:9000",
+          "x-forwarded-host": "gateway.example.com",
+          "x-forwarded-proto": "https",
+        },
+        payload: {
+          grant_type: "authorization_code",
+          client_id: client.clientId,
+          code: "auth-code",
+          resource: `https://gateway.example.com/v1/mcp/${agent.id}`,
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        access_token: rawAccessToken,
+        expires_in: 31_536_000,
+      });
+    } finally {
+      config.api.trustProxy = originalTrustProxy;
+      if (originalAllowlist === undefined) {
+        delete process.env.ARCHESTRA_API_BASE_URL;
+      } else {
+        process.env.ARCHESTRA_API_BASE_URL = originalAllowlist;
+      }
+    }
+  });
+
+  test("applies OAuth token lifetime when resource uses the gateway slug", async ({
+    makeAgent,
+    makeOAuthAccessToken,
+    makeOAuthClient,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const user = await makeUser();
+    const organization = await makeOrganization();
+    await OrganizationModel.patch(organization.id, {
+      oauthAccessTokenLifetimeSeconds: 300,
+    });
+    const agent = await makeAgent({
+      agentType: "mcp_gateway",
+      name: "Default MCP Gateway",
+      organizationId: organization.id,
+    });
+    const client = await makeOAuthClient({ userId: user.id });
+    const rawAccessToken = "cursor-oauth-access-token";
+    const tokenHash = createHash("sha256")
+      .update(rawAccessToken)
+      .digest("base64url");
+    await makeOAuthAccessToken(client.clientId, user.id, {
+      token: tokenHash,
+      expiresAt: new Date("2026-01-01T01:00:00.000Z"),
+    });
+    const issuedAtSeconds = 1_767_225_600;
+    vi.mocked(betterAuth.handler).mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          access_token: rawAccessToken,
+          token_type: "Bearer",
+          expires_in: 3_600,
+          expires_at: issuedAtSeconds + 3_600,
+          scope: "mcp",
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+        },
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/auth/oauth2/token",
+      headers: {
+        host: "localhost:9000",
+      },
+      payload: {
+        grant_type: "authorization_code",
+        client_id: client.clientId,
+        code: "auth-code",
+        resource: `http://localhost:9000/v1/mcp/${agent.slug}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      access_token: rawAccessToken,
+      expires_in: 300,
+      expires_at: issuedAtSeconds + 300,
+    });
+
+    const storedToken = await OAuthAccessTokenModel.getByTokenHash(tokenHash);
+    expect(storedToken?.expiresAt).toEqual(
+      new Date((issuedAtSeconds + 300) * 1000),
+    );
+  });
+
+  test("adds the configured Google hosted domain hint to SSO sign-in URLs", async ({
+    makeIdentityProvider,
+    makeOrganization,
+    makeUser,
+  }) => {
+    const originalEnterpriseValue = config.enterpriseFeatures.core;
+    Object.defineProperty(config.enterpriseFeatures, "core", {
+      value: true,
+      writable: true,
+      configurable: true,
+    });
+
+    const organization = await makeOrganization();
+    const admin = await makeUser();
+
+    try {
+      await makeIdentityProvider(organization.id, {
+        userId: admin.id,
+        providerId: IDENTITY_PROVIDER_ID.GOOGLE,
+        issuer: "https://accounts.google.com",
+        oidcConfig: {
+          issuer: "https://accounts.google.com",
+          pkce: true,
+          clientId: "google-client-id",
+          clientSecret: "google-client-secret",
+          discoveryEndpoint:
+            "https://accounts.google.com/.well-known/openid-configuration",
+          authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenEndpoint: "https://oauth2.googleapis.com/token",
+          jwksEndpoint: "https://www.googleapis.com/oauth2/v3/certs",
+          userInfoEndpoint: "https://openidconnect.googleapis.com/v1/userinfo",
+          hd: "example.com",
+          mapping: { id: "sub", email: "email", name: "name" },
+        },
+      });
+
+      vi.mocked(betterAuth.handler).mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=google-client-id",
+            redirect: true,
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              location:
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=google-client-id",
+            },
+          },
+        ),
+      );
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/auth/sign-in/sso",
+        payload: {
+          providerId: IDENTITY_PROVIDER_ID.GOOGLE,
+          callbackURL: "http://localhost:3000/",
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=google-client-id&hd=example.com",
+        redirect: true,
+      });
+      expect(response.headers.location).toBe(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=google-client-id&hd=example.com",
+      );
+    } finally {
+      Object.defineProperty(config.enterpriseFeatures, "core", {
+        value: originalEnterpriseValue,
+        writable: true,
+        configurable: true,
+      });
+    }
+  });
+
+  describe("x-archestra-client-ip is never forwarded from client input", () => {
+    // `resolveAuthClientIp` in better-auth.ts trusts only this single header,
+    // so if any auth handler forwards a client-supplied value through to
+    // better-auth, the audit IP can be spoofed. These tests make sure every
+    // forwarding handler scrubs the header and re-injects Fastify's
+    // `request.ip` instead.
+    const SPOOFED = "1.2.3.4";
+
+    function lastForwardedHeader(name: string): string | null {
+      const calls = vi.mocked(betterAuth.handler).mock.calls;
+      const last = calls[calls.length - 1]?.[0];
+      if (!last) return null;
+      return last.headers.get(name);
+    }
+
+    test("/api/auth/sign-in/sso strips spoofed x-archestra-client-ip", async () => {
+      vi.mocked(betterAuth.handler).mockResolvedValue(
+        new Response("{}", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/auth/sign-in/sso",
+        headers: { "x-archestra-client-ip": SPOOFED },
+        payload: {
+          providerId: "google",
+          callbackURL: "http://localhost:3000/",
+        },
+      });
+      expect(response.statusCode).toBe(200);
+
+      const forwarded = lastForwardedHeader("x-archestra-client-ip");
+      expect(forwarded).not.toBe(SPOOFED);
+    });
+
+    test("/api/auth/organization/remove-member strips spoofed x-archestra-client-ip", async () => {
+      vi.mocked(betterAuth.handler).mockResolvedValue(
+        new Response("{}", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      await app.inject({
+        method: "POST",
+        url: "/api/auth/organization/remove-member",
+        headers: { "x-archestra-client-ip": SPOOFED },
+        payload: { memberIdOrEmail: "nobody@example.com", organizationId: "x" },
+      });
+
+      expect(lastForwardedHeader("x-archestra-client-ip")).not.toBe(SPOOFED);
+    });
+
+    test("/api/auth/* catch-all strips spoofed x-archestra-client-ip", async () => {
+      vi.mocked(betterAuth.handler).mockResolvedValue(
+        new Response("{}", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      await app.inject({
+        method: "POST",
+        url: "/api/auth/sign-in/email",
+        headers: { "x-archestra-client-ip": SPOOFED },
+        payload: { email: "a@b.c", password: "x" },
+      });
+
+      expect(lastForwardedHeader("x-archestra-client-ip")).not.toBe(SPOOFED);
+    });
+
+    test("/api/auth/oauth2/register strips spoofed x-archestra-client-ip", async () => {
+      vi.mocked(betterAuth.handler).mockResolvedValue(
+        new Response(JSON.stringify({ client_id: "c" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      await app.inject({
+        method: "POST",
+        url: "/api/auth/oauth2/register",
+        headers: { "x-archestra-client-ip": SPOOFED },
+        payload: { client_name: "test" },
+      });
+
+      expect(lastForwardedHeader("x-archestra-client-ip")).not.toBe(SPOOFED);
+    });
+
+    test("/api/auth/oauth2/consent strips spoofed x-archestra-client-ip", async () => {
+      vi.mocked(betterAuth.handler).mockResolvedValue(
+        new Response(JSON.stringify({ url: "http://example.com" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      await app.inject({
+        method: "POST",
+        url: "/api/auth/oauth2/consent",
+        headers: { "x-archestra-client-ip": SPOOFED },
+        payload: { accept: true, scope: "openid", oauth_query: "" },
+      });
+
+      expect(lastForwardedHeader("x-archestra-client-ip")).not.toBe(SPOOFED);
+    });
+
+    test("/api/auth/oauth2/authorize strips spoofed x-archestra-client-ip", async () => {
+      vi.mocked(betterAuth.handler).mockResolvedValue(
+        new Response("ok", {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        }),
+      );
+
+      await app.inject({
+        method: "GET",
+        url: "/api/auth/oauth2/authorize?client_id=test&response_type=code",
+        headers: { "x-archestra-client-ip": SPOOFED },
+      });
+
+      expect(lastForwardedHeader("x-archestra-client-ip")).not.toBe(SPOOFED);
+    });
+  });
+});
+
+async function createAuthTestApp(): Promise<FastifyInstanceWithZod> {
+  const app = createFastifyInstance();
+  const { default: authRoutes } = await import("./auth");
+  await app.register(authRoutes);
+  return app;
+}
