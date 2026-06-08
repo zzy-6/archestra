@@ -1182,7 +1182,11 @@ export function McpCatalogForm({
                         </FormLabel>
                         <FormControl>
                           <Textarea
+<<<<<<< HEAD
                             placeholder={"/path/to/server.js\n--verbose\n(or paste JSON: [\"--flag\",\"value\"])"}
+=======
+                            placeholder={`/path/to/server.js\n--verbose`}
+>>>>>>> b31f6a274d801ffeadff02761201b2eddcee14d7
                             className="font-mono min-h-20"
                             {...field}
                           />

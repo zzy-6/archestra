@@ -34,6 +34,7 @@ export function transformFormToApiData(
 
   // Handle local configuration
   if (values.serverType === "local" && values.localConfig) {
+<<<<<<< HEAD
     // Parse arguments string into array.
     // Support three user-friendly formats:
     // 1) Multi-line: one argument per line
@@ -63,6 +64,15 @@ export function transformFormToApiData(
         argumentsArray = rawArgs.split("\n").map((arg) => arg.trim()).filter((arg) => arg.length > 0);
       }
     }
+=======
+    // Parse arguments string into array
+    const argumentsArray = values.localConfig.arguments
+      ? values.localConfig.arguments
+          .split("\n")
+          .map((arg) => arg.trim())
+          .filter((arg) => arg.length > 0)
+      : [];
+>>>>>>> b31f6a274d801ffeadff02761201b2eddcee14d7
 
     data.localConfig = {
       command: values.localConfig.command || undefined,
